@@ -14,7 +14,7 @@ namespace NDepend.Mcp.Services {
                 IAnalysisResult analysisResult, 
                 IAnalysisResult baselineResult, 
                 ILogger logger, 
-                NdarWatcher ndarWatcher) {
+                NdarWatcher? ndarWatcher) {
             Project = analysisResult.AnalysisResultRef.Project;
             AnalysisResult = analysisResult;
             BaselineResult = baselineResult;
@@ -33,10 +33,10 @@ namespace NDepend.Mcp.Services {
         public IAnalysisResult BaselineResult { get; }
 
         private readonly ILogger m_Logger;
-        private readonly IDisposable m_NdarWatcher;
+        private readonly IDisposable? m_NdarWatcher; // null: the service doesn't watch (NDepend.AI)
 
         public void Dispose() {
-            m_NdarWatcher.Dispose();
+            m_NdarWatcher?.Dispose();
             // Do NOT dispose the two init tasks: they can still be RUNNING when a new analysis result
             // triggers the NdarWatcher re-initialization that disposes the previous session — and
             // disposing a non-completed Task throws InvalidOperationException on the watcher thread,
@@ -44,11 +44,9 @@ namespace NDepend.Mcp.Services {
         }
 
 
-        // public (not internal): the NDepend.AI fix-issues orchestrator manages its analysis snapshots
-        // explicitly and must stop this watcher (meant for the MCP server process) from re-initializing
-        // sessions on every fresh analysis result it persists.
+        // public (not internal) coz tested
         public void StopWatchingForNewAnalysisResult() {
-            m_NdarWatcher.Dispose();
+            m_NdarWatcher?.Dispose();
         }
 
         // Eventually wait for an async computation to end with GetAwaiter()

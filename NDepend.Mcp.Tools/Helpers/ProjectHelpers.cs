@@ -4,6 +4,17 @@ using NDepend.Path;
 using NDepend.Project;
 
 namespace NDepend.Mcp.Helpers {
+
+    // what to know about the project baseline BEFORE loading it, see ProjectHelpers.GetBaselineState()
+    public enum ProjectBaselineState {
+        // No baseline to load: none configured, or it cannot be resolved (no analysis result stored yet for example).
+        None,
+        // The baseline .ndar file is on disk: it can be loaded.
+        OnDisk,
+        // The baseline is configured as a particular analysis result whose .ndar file is not on disk: loading it throws.
+        FileMissing
+    }
+
     public static class ProjectHelpers {
 
 
@@ -90,6 +101,20 @@ namespace NDepend.Mcp.Helpers {
 
 
         extension(IProject project) {
+            // 19Nov2026: resolve the project baseline AND check that its .ndar file is on disk.
+            // The API returns the reference of a baseline configured as a particular analysis result also when its
+            // file is missing (the analysis can still download it from GitHub), and loading such a reference throws
+            // an NDepend.Analysis.AnalysisException.
+            // baselineRef is null only when None is returned.
+            public ProjectBaselineState GetBaselineState(out IAnalysisResultRef? baselineRef) {
+                if (project.BaselineDuringAnalysis.TryGetAnalysisResultRefToCompareWith(out IAnalysisResultRef baselineRefTmp) != TryGetAnalysisResultRefToCompareWithResult.DoCompareWith) {
+                    baselineRef = null;
+                    return ProjectBaselineState.None;
+                }
+                baselineRef = baselineRefTmp;
+                return baselineRefTmp.AnalysisResultFilePath.Exists ? ProjectBaselineState.OnDisk : ProjectBaselineState.FileMissing;
+            }
+
             internal IAnalysisResult RunAnalysisWithLog(ILogger logger, Action stopWatchingForNewAnalysisResultProc, Action<int>? reportProgressProc = null) {
                 // Avoid the risk to load the analysis result about to be created by RunAnalysis()
                 stopWatchingForNewAnalysisResultProc();

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+﻿
 using ModelContextProtocol;
 using NDepend.Analysis;
 using NDepend.Mcp.Helpers;
@@ -9,6 +9,13 @@ using NDepend.Project;
 namespace NDepend.Mcp.Services;
 
 public class NDependService : INDependService {
+
+    private readonly bool m_WatchForNewAnalysisResult;
+
+    // Don't watchForNewAnalysisResult in other contexts than the MCP Server (like when called from NDepend.AI)
+    public NDependService(bool watchForNewAnalysisResult = true) {
+        m_WatchForNewAnalysisResult = watchForNewAnalysisResult;
+    }
 
     private Session? m_Session;
     public bool IsInitialized(out Session session) {
@@ -97,7 +104,7 @@ public class NDependService : INDependService {
         } else {
             var loadTask = Task.Run(() => resultRef.Load(progressLog => { reportProgressProc?.Invoke(progressLog.EstimatedPercentageDone); }));
 
-            if (project.BaselineDuringAnalysis.TryGetAnalysisResultRefToCompareWith(out IAnalysisResultRef baselineRef) == TryGetAnalysisResultRefToCompareWithResult.DoCompareWith) {
+            if (TryGetBaselineRefOnDisk(project, logger, out IAnalysisResultRef baselineRef)) {
                 // Concurrent load of current snapshot (or run analysis) and baseline snapshot (if any)
                 logger.LogInformation(
                     $"Loading both the current analysis result obtained on {resultRef.Date.GetString()} and the baseline analysis result obtained on {baselineRef.Date.GetString()}.");
@@ -118,6 +125,18 @@ public class NDependService : INDependService {
         return session;
     }
 
+    // 19Nov2026: the baseline to load, only when its .ndar file is on disk. A baseline configured as a particular
+    // analysis result whose file is missing means no baseline here, with a warning (like the analysis does):
+    // loading it throws an NDepend.Analysis.AnalysisException.
+    private static bool TryGetBaselineRefOnDisk(IProject project, ILogger logger, out IAnalysisResultRef baselineRef) {
+        ProjectBaselineState state = project.GetBaselineState(out IAnalysisResultRef? baselineRefOrNull);
+        baselineRef = baselineRefOrNull!;
+        if (state == ProjectBaselineState.FileMissing) {
+            logger.LogWarning($"The baseline configured in the project is not found: `{baselineRef.AnalysisResultFilePath}`. No baseline is loaded.");
+        }
+        return state == ProjectBaselineState.OnDisk;
+    }
+
     public bool InitializeFromAnalysisResult(IAnalysisResult analysisResult, ILogger logger, Action<int>? reportProgressProc, out Session session) {
         logger.LogInformation($"Initialize from the analysis result obtained on {analysisResult.AnalysisResultRef.Date.GetString()}.");
         IAnalysisResult baselineResult = analysisResult; // If no baseline result, define it as the current result (which will mean no diff)
@@ -126,7 +145,7 @@ public class NDependService : INDependService {
             logger.LogInformation($"Baseline is the previous analysis result obtained on {ar.AnalysisResultRef.Date.GetString()}.");
             baselineResult = ar;
 
-        } else if (analysisResult.AnalysisResultRef.Project.BaselineDuringAnalysis.TryGetAnalysisResultRefToCompareWith(out IAnalysisResultRef baselineRef) == TryGetAnalysisResultRefToCompareWithResult.DoCompareWith) {
+        } else if (TryGetBaselineRefOnDisk(analysisResult.AnalysisResultRef.Project, logger, out IAnalysisResultRef baselineRef)) {
             logger.LogInformation($"Loading the baseline analysis result obtained on {baselineRef.Date.GetString()}.");
             baselineResult = baselineRef.Load();
         }
@@ -142,9 +161,11 @@ public class NDependService : INDependService {
             IAnalysisResult baselineResult) {
 
         // Set a file watcher so when a new analysis result is created, we reload it to get the latest issues
-        var ndarWatcher = new NdarWatcher(
-            new NewAnalysisResultParams(result.AnalysisResultRef.Project, logger, result.AnalysisResultRef.AnalysisResultFilePath),
-            this.OnNewAnalysisResultHandler);
+        NdarWatcher? ndarWatcher = m_WatchForNewAnalysisResult
+            ? new NdarWatcher(
+                new NewAnalysisResultParams(result.AnalysisResultRef.Project, logger, result.AnalysisResultRef.AnalysisResultFilePath),
+                this.OnNewAnalysisResultHandler)
+            : null;
         // NOTE: we could watch for assemblies and re-analyze when they've all been compiled!!
         //       but this would interfer with the NDepend VS extension which trigger analysis already.
         //IAbsoluteFilePath[] appAsmFilePaths = result.CodeBase.Application.Assemblies.Select(a => a.FilePath).ToArray();
@@ -161,6 +182,10 @@ public class NDependService : INDependService {
 
     // This handler method is called when a new analysis result (.ndar file) is available for the currently loaded project.
     private void OnNewAnalysisResultHandler(NewAnalysisResultParams @params) {
+        // 10Dec2026: the session this reload replaces. None when the watching got stopped meanwhile.
+        Session? sessionWatched = m_Session;
+        if (sessionWatched == null) { return; }
+
         if (!@params.Project.TryGetMostRecentAnalysisResultRef(out IAnalysisResultRef resultRef) ||
             !resultRef.AnalysisResultFilePath.Equals(@params.NewNdarFilePath)) {
             return;
@@ -171,6 +196,12 @@ public class NDependService : INDependService {
              New analysis result detected `{@params.NewNdarFilePath.ToString()}` obtained at {resultRef.Date}. Load it!
              """);
         IAnalysisResult analysisResult = resultRef.Load();
+
+        // Stopped or initialized again during the load (an analysis run from this server): not the result to show
+        if (!ReferenceEquals(m_Session, sessionWatched)) {
+            @params.Logger.LogInformation($"The analysis result `{@params.NewNdarFilePath.ToString()}` is dropped: another one got loaded meanwhile.");
+            return;
+        }
         InitializeFromAnalysisResult(analysisResult, @params.Logger, _ => { }, out _);
     }
 
